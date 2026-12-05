@@ -214,7 +214,18 @@ python3 ama-field/sitl/autoland_circuit_test.py /tmp/run2 block=1 arc=180 fnl=8
 
 # pits detection, arming block, fence bounce-back in FBWB
 python3 ama-field/sitl/pits_fence_test.py /tmp/run3 fallback FBWB
+
+# high exit (descent arc too short): dive onto the final or go-around, and a
+# throttle-stick go-around on the final; then the safety checks
+python3 ama-field/sitl/autoland_circuit_test.py /tmp/run4 wpalt=40 alt=40 arc=150 pmin=-12 wait=500
+python3 ama-field/sitl/autoland_circuit_test.py /tmp/run5 wpalt=40 alt=40 arc=210 thrab=1 LAND_ABORT_THR=1 wait=450
+python3 ama-field/sitl/check_circuit_safety.py /tmp/run4 /tmp/run5
 ```
+
+`check_circuit_safety.py` fails a run that turns more than 300° in one stretch
+below `AUTOLAND_WP_ALT` − 3 m (a lap below circuit height), a go-around that turns
+more than 25° off the runway heading before it is back at `AUTOLAND_WP_ALT`, or a
+run that doesn't land. It also prints the touchdown from the aim and the dives.
 
 - The SITL aircraft is ArduPilot's stock plane model. Try your own aircraft's speeds
   and tuning with the script options:
@@ -240,6 +251,9 @@ python3 ama-field/sitl/pits_fence_test.py /tmp/run3 fallback FBWB
   - `wcf`: simulated baro error from airspeed (`SIM_BARO_WCF_FWD`, stock SITL)
   - `slew`: `TKOFF_THR_SLEW`
   - `wipe=0`: keep the parameters saved by the previous run in the same directory
+  - `thrab=1`: the throttle stick to full for 2 s on the final (go-around with
+    `LAND_ABORT_THR=1`); `updraft=6`: a 6 m/s updraft for 4 s early on the final;
+    `wait=500`: longer wait for the landing after a climb-out or go-around
 - Run several at once with `inst=0`, `inst=1`, and so on.
 - The test sets `RC_OVERRIDE_TIME` -1. At 8× speed, a pause of under half a second
   in the script would otherwise hand control to the simulator's own RC input,
@@ -328,23 +342,46 @@ gate and in-range rule, and the board-specific items.
   start of the final: 4.6–6.7 m in the logs and SITL, then a dive at up to 4.7 m/s.
   The plan is now read ahead by ground speed × `TECS_HDEM_TCONST` along the circle,
   so the lagged demand follows the plan itself.
-- The descent starts when the aircraft itself (not the read-ahead target) reaches
-  `AUTOLAND_DSC_ARC`, so 180 works on a half-turn arrival from downwind. At that
-  moment the read-ahead target is already part way down; the 3 s lag turns that
-  step into the same even sink from the start point. It only arms within 3 m of
-  circuit height: selected higher, the stock loiter-to-alt spirals down to circuit
-  height first (SITL from 100 m: about 2.9 m/s to 21 m, then the normal profile;
-  before this, the profile armed on the first pass and the aircraft spiralled straight
-  down to `AUTOLAND_FNL_HGT` and circled there). It starts from the height the
-  aircraft is at, and reports a planned sink above 2.5 m/s.
-- It starts only with the aircraft within 15 m (or a quarter radius) of the circle
-  and turning its way: joining it is often an S-turn, during which the degrees to go
-  mean nothing. Established past the start point, it starts there if 60% of the
-  descent arc is left; otherwise one more lap. It never climbs back (the circle part
-  of the target is latched), and an extra lap holds that height until clear of the
-  exit.
-- At the exit, more than 2.5 m above `AUTOLAND_FNL_HGT` flies another lap (at most
-  two). The final glides from `AUTOLAND_FNL_HGT` at the exit point (usually a little
+- From selection, `TRANSIT` targets circuit height directly (`update_target_altitude()`),
+  so the aircraft climbs or descends on the way and reaches the base circle at circuit
+  height; v18 held the selection height to the circle and spiralled down there, which
+  cost a lap (logs 10 and 12, selected at 67–73 m). More than 3 m below circuit
+  height at selection, it climbs straight ahead first (`start_climb_out()` on the
+  current ground course).
+- The descent arc is `AUTOLAND_DSC_ARC`, or longer when that is needed to come down
+  from the start height to `AUTOLAND_FNL_HGT` at `AUTOLAND_SINK`, by airspeed (around a
+  circle the ground speed averages out to about the airspeed), plus 60° per climb-out
+  for height; 90–320°. It starts when the aircraft itself (not the read-ahead
+  target) reaches the start point; at that moment the read-ahead target is already
+  part way down, and the 3 s lag turns that step into the same even sink. It only
+  arms within 3 m of circuit height, with the aircraft within 15 m (or a quarter
+  radius) of the circle and turning its way. Established past the start point, it
+  starts there only if the turn left is enough for `AUTOLAND_SINK` (v18 started with
+  60% of the arc left, up to 1.7 × the planned sink); otherwise it circles on at
+  circuit height. It never climbs back (the circle part of the target is latched).
+- `leave_circle()` decides the exit. More than 2.5 m above `AUTOLAND_FNL_HGT`
+  before the descent started: another lap at circuit height, as many as it takes.
+  Once it has started, it always leaves at the end of that turn: if the lineup check
+  (±10° until a full lap is flown) misses its window, it leaves when the turn still
+  to go reads 0 (`must_leave`). v18 flew a further lap at the lowest target,
+  `AUTOLAND_FNL_HGT`, which nearly put the test aircraft into trees (log 13).
+- High after the descent started, up to `AUTOLAND_DIVE`: a straight dive to the
+  glide path, joining it halfway to the aim (`dive_excess`, `final_path_hgt()`). Not
+  a steep glide all the way: past halfway the stock code flares `LAND_FLARE_SEC`
+  before the ground at the current sink rate (`AP_Landing_Slope.cpp`), so a steep
+  final flares from 5–6 m and floats; in SITL steep glides of 11–17° landed 77–141 m
+  past the aim, and dives needing 12° or more 23–49 m past it. Higher than
+  `AUTOLAND_DIVE`: a straight climb along the runway line to circuit height, then
+  `_enter()` plans the circuit again (`replanning` keeps the climb-out count, and each
+  adds 60° to the next descent arc).
+- Go-around, the last resort: on the final before the flare, more than
+  `AUTOLAND_DIVE` + 2.5 m (at least 5 m) above `final_path_hgt()`, or the throttle
+  stick at 90% or more with `LAND_ABORT_THR` 1 (stock only aborts in AUTO missions).
+  `GO_AROUND` stage: flight stage NORMAL, L1 along the runway line (from
+  `AUTOLAND_WP_DIST` behind the aim to 1 km past it), roll limited to
+  `LEVEL_ROLL_LIMIT`, target `AUTOLAND_WP_ALT` above the aim (at least 10 m), then
+  `_enter()`.
+- The final glides from `AUTOLAND_FNL_HGT` at the exit point (usually a little
   before `land_start`) to the aim; `land_start`'s height is put on that line, so the
   stock approach-stage slope continues it.
 - `AUTOLAND_FNL_HGT` 0 keeps the old continuous glide.

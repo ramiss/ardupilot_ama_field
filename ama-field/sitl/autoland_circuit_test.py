@@ -31,6 +31,11 @@ usage: autoland_circuit_test.py <outdir> [key=val ...]
   loiter=90                     stop after N s of takeoff loiter (loiter-only test)
   block=1                       after landing try TAKEOFF again (should be refused),
                                 then disarm/re-arm and try again (should be accepted)
+  thrab=1                       throttle stick to full for 2 s (sim) after "Landing approach start"
+                                (go-around with LAND_ABORT_THR=1), once
+  wait=240                      seconds (wall clock, 8x) to wait for the landing after AUTOLAND
+  updraft=6                     a 6 m/s updraft for 4 s (sim), from 1 s after the first
+                                "Landing approach start" (SIM_WIND_DIR_Z 90), once
 """
 import json, math, os, subprocess, sys, time
 from pymavlink import mavutil
@@ -86,7 +91,9 @@ proc = subprocess.Popen([BIN, '-S', '--model', 'plane', '--speedup', str(speedup
 time.sleep(3)
 m = mavutil.mavlink_connection('tcp:127.0.0.1:%d' % (5760+10*int(opt.get('inst','0'))), source_system=255, source_component=190)
 m.wait_heartbeat(timeout=60)
-track, texts = [], []
+track, texts, tmsgs = [], [], []
+thr_abort = []
+gust = []
 rc = [1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500]
 last_rc = 0.0
 phase = 'ground'
@@ -112,7 +119,31 @@ def pump(seconds, cond=None):
                               mode=m.flightmode, yaw=last_yaw[0], armed=bool(m.motors_armed()), phase=phase))
         elif t == 'STATUSTEXT':
             texts.append((phase, msg.text))
+            tmsgs.append((track[-1]['t'] if track else 0.0, phase, msg.text))
             print('  MSG:', msg.text, flush=True)
+            if opt.get('thrab') == '1' and 'Landing approach start' in msg.text and not thr_abort:
+                # pilot pushes the throttle stick to full on the final
+                thr_abort.append(time.time() + 2.0 / speedup)
+                rc[2] = 2000
+                texts.append((phase, 'TEST: throttle full'))
+                tmsgs.append((track[-1]['t'] if track else 0.0, phase, 'TEST: throttle full'))
+        if len(thr_abort) == 1 and time.time() >= thr_abort[0]:
+            thr_abort.append(True)
+            rc[2] = 1000
+        if opt.get('updraft') and t == 'STATUSTEXT' and 'Landing approach start' in msg.text and not gust:
+            gust.append(time.time() + 1.0 / speedup)
+        if len(gust) in (1, 2) and time.time() >= gust[-1]:
+            # first: the updraft starts; second: it stops
+            up = len(gust) == 1
+            for name, val in (('SIM_WIND_DIR_Z', 90.0 if up else 0.0),
+                              ('SIM_WIND_SPD', float(opt['updraft']) if up else float(opt.get('wind', 0)))):
+                for _ in range(3):
+                    m.mav.param_set_send(m.target_system, m.target_component, name.encode(), val,
+                                         mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
+            gust.append(time.time() + 4.0 / speedup if up else True)
+            note = 'TEST: updraft %s m/s' % opt['updraft'] if up else 'TEST: updraft over'
+            texts.append((phase, note))
+            tmsgs.append((track[-1]['t'] if track else 0.0, phase, note))
             if opt.get('rffail') == 'eng' and 'Rangefinder engaged' in msg.text and not rf_failed:
                 # the sensor dies half a second (sim) after it was taken into use
                 rf_failed.append(time.time() + 0.5 / speedup)
@@ -261,11 +292,11 @@ if ok:
         r2 = set_mode('TAKEOFF')
         print('TAKEOFF after disarm + re-arm -> accepted:', r2, flush=True)
     else:
-        pump(240, lambda x: x.get_type() == 'HEARTBEAT' and x.get_srcSystem() == 1 and
+        pump(float(opt.get('wait', 240)), lambda x: x.get_type() == 'HEARTBEAT' and x.get_srcSystem() == 1 and
              not (x.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED))
         pump(3)
 json.dump(dict(opt=opt, home=HOME, stop=stop, pits=pits, rally=rally, track=track, texts=texts,
-               autoland_engaged=ok), open('result.json', 'w'))
+               tmsgs=tmsgs, autoland_engaged=ok), open('result.json', 'w'))
 # saved parameters are reused with wipe=0: put the "pits" GPS glitch back for the next boot
 setp('SIM_GPS1_GLTCH_X', pits_glitch[0]); setp('SIM_GPS1_GLTCH_Y', pits_glitch[1])
 pump(2)

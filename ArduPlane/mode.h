@@ -1022,6 +1022,8 @@ public:
     AP_Int16 desc_arc;
     AP_Float rollout_gain;
     AP_Float final_hgt;
+    AP_Float dive_max;
+    AP_Float circle_sink;
 
     // Bitfields of AUTOLAND_OPTIONS
     enum class AutoLandOption {
@@ -1034,7 +1036,8 @@ public:
         CLIMB,
         TRANSIT,   // runway options: fly to the base circle holding altitude
         LOITER,
-        LANDING
+        LANDING,
+        GO_AROUND  // runway options: straight climb to circuit height, then back to the base circle
     };
 
     bool autoland_option_is_set(AutoLandOption option) const {
@@ -1132,9 +1135,22 @@ protected:
         uint8_t extra_laps;     // laps added because the aircraft was high at the exit
         bool block_exit;        // flying an extra lap: don't leave at this pass
         float final_frac_max;   // final glide starts this many AUTOLAND_WP_DIST out (the circle exit)
+        float dive_excess;      // left the circle this high above the final's glide path, m (0 = on it)
+        float dive_exit_dist;   // from the touchdown aim, where it left the circle, m
         float tconst;           // TECS_HDEM_TCONST, s
     } circle_dsc;
     bool circle_descent_height(float &hgt);
+
+    // leaving the base circle: final from AUTOLAND_FNL_HGT, a dive onto it, or a go-around
+    void leave_circle(void);
+    bool height_above_aim(float &hgt) const;
+    void start_go_around(const char *why);
+    void start_climb_out(const Location &from, const Location &to, float hgt);
+    void runway_line(Location &from, Location &to) const;
+    float go_around_hgt;          // climb to this height above the touchdown aim, m
+    uint8_t height_go_arounds = 0; // climb-outs for height this AUTOLAND: each starts the next descent 60 deg earlier
+    bool replanning = false;       // _enter() called after a climb-out, not on selecting AUTOLAND
+    float final_path_hgt(float dist) const;
 
     // touchdown report: where each landing touched down from the roll start
     enum class TdLearnState : uint8_t {

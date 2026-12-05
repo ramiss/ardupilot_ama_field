@@ -206,28 +206,41 @@ take off with TAKEOFF.
 1. **Level at the selected height.** The circuit height is the height when AUTOLAND
    is selected. It is limited to between `AUTOLAND_WP_ALT` (the minimum, for
    obstacles) and 0.25 × `AUTOLAND_WP_DIST` (the maximum, so the final isn't too
-   steep). Selected higher than that, it holds altitude to the base circle, spirals
-   down on it to circuit height (about 3 m/s with `TECS_PITCH_MIN` -12), and then
-   flies the normal descent below. Selected lower than `AUTOLAND_WP_ALT`, it climbs.
+   steep). From the moment AUTOLAND is selected it heads for circuit height on the
+   way to the base circle, so it arrives there at circuit height; if the way is too
+   short, it finishes coming down on the circle. Selected more than 3 m below circuit
+   height, it first climbs straight ahead to it, then turns for the circle: it never
+   turns below circuit height.
 2. **Base circle on the far side.** It is centred `AUTOLAND_WP_DIST` behind the
    touchdown aim, `AUTOLAND_SIDEGAP` from the extended centreline. The radius is
    sized for speed and wind, up to 60 m, so the turn onto final ends lined up rather
    than overshooting across the centreline toward the pits.
-3. **Even descent on the base circle.** The aircraft starts descending
-   `AUTOLAND_DSC_ARC` degrees before it is lined up and comes down at one even sink
+3. **Even descent on the base circle.** The aircraft comes down at one even sink
    rate to `AUTOLAND_FNL_HGT`, reached 60° before lined up. The last 60° of the turn
    are flown level, so the aircraft is settled before the final starts.
-   - Arriving from downwind, the turn onto final is about 180°, so 180 starts the
-     descent as that turn begins (about 1.8 m/s from 21 m to 8 m on the example
-     aircraft).
-   - The descent only starts once the aircraft is established on the circle. If that
-     is past the start point (a value bigger than the arrival turn, such as 240), it
-     starts there, as long as at least 60% of the descent is still ahead.
-   - Too small a value leaves too little turn for the height to lose: below about
-     150 on a 20 m circuit you see *"Autoland: descent N m/s, raise AUTOLAND_DSC_ARC"*.
-   - If it reaches the end of the turn more than 2.5 m high it flies one more lap,
-     coming down to `AUTOLAND_FNL_HGT` on it, rather than dive.
+   - It starts `AUTOLAND_DSC_ARC` degrees before it is lined up, or earlier if that
+     is needed to keep the sink at or below `AUTOLAND_SINK` (at most 320°). Arriving
+     from downwind, the turn onto final is about 180°, so 180 starts the descent as
+     that turn begins.
+   - It circles at circuit height until it reaches that start point. Joined the
+     circle past it, it starts there only if enough turn is left for
+     `AUTOLAND_SINK`; otherwise another lap at circuit height
+     (*"Autoland: Nm high on the final turn, another lap"*).
+   - If it still ends the turn more than 2.5 m high (it couldn't hold
+     `AUTOLAND_SINK`):
+     - up to `AUTOLAND_DIVE` (4 m) high: it dives straight to the final's glide
+       path, joining it halfway to the aim, so the second half and the flare are
+       normal. It comes in a little faster;
+     - higher: it climbs straight out along the runway line to circuit height, then
+       turns back to the base circle; the next descent starts 60° earlier.
+   - Once the descent has started it never flies another lap below circuit height.
    - Set `AUTOLAND_DSC_ARC` to 0 to stay level until lined up.
+   - **Go-around**, the last resort: pushed more than `AUTOLAND_DIVE` + 2.5 m above
+     the final's path (a strong updraft), or the throttle stick above 90% on the
+     final before the flare with `LAND_ABORT_THR` 1. A straight climb along the
+     runway line, with the roll limited to `LEVEL_ROLL_LIMIT` as on a takeoff, to
+     `AUTOLAND_WP_ALT` (at least 10 m); only there does it turn, back to the base
+     circle for a new attempt.
 4. **Gentle final.** A straight glide from `AUTOLAND_FNL_HGT` at the circle exit to
    the touchdown aim (8 m over 85 m is about 5.4°, 1.5 m/s at 16 m/s). At that sink
    rate the flare has little to do. The base circle ends `AUTOLAND_SIDEGAP` to the
@@ -403,6 +416,8 @@ field settings are listed; everything else is stock ArduPlane.
 | `AUTOLAND_SIDEGAP` | Buffer between the runway centreline and the field mode's two circles, on the side away from the pits. The AUTOLAND base circle stays this far out, so the turn onto final ends there and can't overshoot toward the pits. The runway circle (TAKEOFF loiter, RTL without a rally point, fence return) stays this + 10 m out, at least 15 m. Other loiters (LOITER mode, mission and GUIDED loiters) aren't affected. | 5 m |
 | `AUTOLAND_DSC_ARC` | Degrees before lined up where the descent starts. 180 = as the turn from downwind begins. Smaller = later and steeper; the base circle must be clear down to `AUTOLAND_FNL_HGT`. | 150–180 |
 | `AUTOLAND_FNL_HGT` | Height at the start of the final. Lower = a gentler final but lower over the ground before the aim point. | 8 m |
+| `AUTOLAND_SINK` | Planned sink rate of the circle descent: it starts earlier than `AUTOLAND_DSC_ARC` if needed to stay at or below this. A rate the aircraft holds comfortably at `TECS_PITCH_MIN`. | 2–3 m/s |
+| `AUTOLAND_DIVE` | Most it may be high at the end of the turn and still dive onto the final; higher, it climbs straight out and circles again. 0 = never dive. | 4 m |
 | `CRUISE_ALT_FLOOR` | FBWB/CRUISE floor, usually = `AUTOLAND_WP_ALT`. | 20 m |
 | `FENCE_RADIUS`, `FENCE_ALT_MAX` | Big enough for `AUTOLAND_WP_DIST` + `AUTOLAND_TD_OFS` + base circle radius behind the roll start, and `AUTOLAND_SIDEGAP` + 2 × radius to the side, plus the fence overshoot. | 240–300 m |
 
@@ -516,15 +531,21 @@ Every parameter, with how to choose its value, is covered in
 | Fence: turned back, MODE resumed | Fence bounce-back complete. |
 | Autoland: circuit at Nm, descend on final | Circuit height chosen. |
 | Autoland: circuit on left/right side | Circuit side (away from the pits). |
-| Autoland: on circle, descending | It was selected above the height cap, and is now coming down on the base circle. |
+| Autoland: on circle at Nm | It reached the base circle, at this height above the touchdown aim. |
+| Autoland: Nm below circuit, climbing straight out | Selected below circuit height: a straight climb to it before turning for the circle. |
 | Autoland: no takeoff point captured | AUTOLAND refused. |
-| Autoland: Nm high on the final turn, another lap | It reached the end of the base turn more than 2.5 m above `AUTOLAND_FNL_HGT` (it joined the circle too late to descend, or couldn't come down fast enough): one more lap instead of a dive. At most two extra laps. |
+| Autoland: Nm high on the final turn, another lap | It reached the end of the base turn before the descent had started (it joined the circle too late, or was still coming down to circuit height): another lap at circuit height. |
+| Autoland: Nm high, diving to the glide path | It ended the turn up to `AUTOLAND_DIVE` high: a dive to the final's glide path, joining it halfway to the aim. Comes in a little faster. |
+| Autoland: Nm high, climbing straight out to Nm | It ended the turn more than `AUTOLAND_DIVE` high: a straight climb along the runway line to circuit height, then back to the circle. |
+| Autoland: go-around (reason), climb to Nm on runway line | The last resort: pushed well above the glide path on the final, or the throttle stick above 90% on the final (`LAND_ABORT_THR` 1). A straight climb along the runway line to `AUTOLAND_WP_ALT`. |
+| Autoland: at Nm, back to the base circle | The straight climb is done: it turns back to the base circle and tries again. |
+| Autoland: next descent starts N deg earlier | After climbing out because the descent couldn't keep up. |
 | Rangefinder engaged at Nm | The rangefinder is now used for the flare and touchdown. |
 | Rangefinder can't see ground on wheels: blind-zone touchdown | At arming: `RNGFND1_GNDCLR` is below `RNGFND1_MIN`, so touchdown is detected from the range ending at the bottom (information only). |
 | Rangefinder range below flare height: flare decided by baro | At arming: `RNGFND1_MAX` is less than `LAND_FLARE_ALT` + 1 m (information only). |
 | Autoland: touchdown +Nm from roll start | Where this landing touched down, along the runway line: + past the roll start, − before it. |
 | Autoland: suggest AUTOLAND_TD_OFS N (now M) | The `AUTOLAND_TD_OFS` that would have put this landing on the roll start (M + the distance above). Average a few and set it; nothing is changed automatically. |
-| Autoland: descent N m/s, raise AUTOLAND_DSC_ARC | The descent arc is too short for the height to lose (more than 2.5 m/s planned). Usually followed by another lap. |
+| Autoland: descent N m/s, above AUTOLAND_SINK | Even the longest descent arc (320°) needs more than `AUTOLAND_SINK`: the circuit is too high for it. Lower the circuit or allow a faster sink. |
 | Autoland: touchdown not seen | It disarmed before a touchdown was confirmed. |
 
 ---

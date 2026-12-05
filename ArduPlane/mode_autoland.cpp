@@ -19,9 +19,14 @@ constexpr float fast_climb_extra_alt = 10;
 static constexpr float AUTOLAND_LEVEL_ARC_DEG = 60.0f;
 // shortest circle descent: AUTOLAND_DSC_ARC is raised to at least this
 static constexpr float AUTOLAND_MIN_DSC_ARC_DEG = AUTOLAND_LEVEL_ARC_DEG + 30.0f;
-// leave the circle only within this height above the final's start height,
-// otherwise fly one more lap
+// longest: the degrees still to go read 0 for the first 30 degrees past the exit
+static constexpr float AUTOLAND_MAX_DSC_ARC_DEG = 320.0f;
+// leave the circle with the planned final only within this height above the
+// final's start height; higher, a dive onto the glide path, a lap at circuit height or a
+// go-around (see leave_circle())
 static constexpr float AUTOLAND_EXIT_HIGH_M = 2.5f;
+// a go-around climbs to AUTOLAND_WP_ALT, and at least this high, before it turns
+static constexpr float AUTOLAND_GO_AROUND_MIN_HGT = 10.0f;
 // the base circle ends AUTOLAND_SIDEGAP to the far side of the runway line; on the
 // final, track the line with this fraction of NAVL1_PERIOD so the aircraft is on
 // the centreline early instead of converging over most of the final
@@ -94,7 +99,7 @@ const AP_Param::GroupInfo ModeAutoLand::var_info[] = {
 
     // @Param: DSC_ARC
     // @DisplayName: Descent start on the final turn
-    // @Description: With AUTOLAND_OPTIONS bits 1+2, the circuit is flown level and the descent starts this many degrees before the end of the final turn. With AUTOLAND_FNL_HGT set, the circle descent is one even sink rate down to AUTOLAND_FNL_HGT, reached 60 degrees before the end of the turn; the last 60 degrees are flown level, then the final glides from there to the touchdown aim. This is where the aircraft itself starts descending. From downwind the turn onto final is about 180 degrees, so 180 starts the descent as that turn begins: about 1.8 m/s from a 21m circuit to 8m on a 54m circle at 16 m/s. The higher the circuit and the smaller this angle, the faster the sink; on a 20m circuit below about 150 the arc is too short ("Autoland: descent N m/s, raise AUTOLAND_DSC_ARC") and it flies another lap. Established on the circle past the start point, it starts there if at least 60% of the descent arc is left, so a value above the arrival turn (e.g. 240 on a 180 degree arrival) starts where the aircraft joins the circle. Raised to at least 90. With AUTOLAND_FNL_HGT 0: one continuous glide from circuit height over the rest of the turn and the final. 0 = stay level until lined up on final.
+    // @Description: With AUTOLAND_OPTIONS bits 1+2, the circuit is flown level and the descent starts this many degrees before the end of the final turn. With AUTOLAND_FNL_HGT set, the circle descent is one even sink rate down to AUTOLAND_FNL_HGT, reached 60 degrees before the end of the turn; the last 60 degrees are flown level, then the final glides from there to the touchdown aim. From downwind the turn onto final is about 180 degrees, so 180 starts the descent as that turn begins. It starts earlier than this if that is needed to keep the sink at or below AUTOLAND_SINK (at most 320 degrees before), and 60 degrees earlier again after each climb-out because the last descent couldn't keep up. Established on the circle past the start point, it starts there if enough of the turn is left for AUTOLAND_SINK; otherwise it circles on at circuit height until it reaches the start point. Raised to at least 90. With AUTOLAND_FNL_HGT 0: one continuous glide from circuit height over the rest of the turn and the final. 0 = stay level until lined up on final.
     // @Range: 0 270
     // @Increment: 5
     // @Units: deg
@@ -119,6 +124,24 @@ const AP_Param::GroupInfo ModeAutoLand::var_info[] = {
     // @Units: m
     // @User: Standard
     AP_GROUPINFO("FNL_HGT", 12, ModeAutoLand, final_hgt, 8),
+
+    // @Param: DIVE
+    // @DisplayName: Most it may be high and still dive onto the final
+    // @Description: With AUTOLAND_OPTIONS bits 1+2 and AUTOLAND_FNL_HGT set: if the aircraft ends the final turn more than 2.5m above AUTOLAND_FNL_HGT but no more than this, it dives in a straight line to the final's glide path, joining it halfway to the touchdown aim; the second half and the flare are normal, and it comes in a little faster. Higher than this, it climbs straight out along the runway line to circuit height and flies another circle, never turning below circuit height. On the final, pushed more than this plus 2.5m above the glide path (a strong updraft), it goes around the same way. 0 = never dive.
+    // @Range: 0 10
+    // @Increment: 0.5
+    // @Units: m
+    // @User: Standard
+    AP_GROUPINFO("DIVE", 13, ModeAutoLand, dive_max, 4),
+
+    // @Param: SINK
+    // @DisplayName: Circle descent sink rate
+    // @Description: With AUTOLAND_OPTIONS bits 1+2 and AUTOLAND_FNL_HGT set: the planned sink rate of the descent on the base circle. The descent starts AUTOLAND_DSC_ARC degrees before lined up, or earlier if that is needed to come down from circuit height to AUTOLAND_FNL_HGT at no more than this rate (at most 320 degrees before). Until the aircraft reaches that start point at circuit height it keeps circling at circuit height. Set it to a rate the aircraft comfortably holds at TECS_PITCH_MIN.
+    // @Range: 1 5
+    // @Increment: 0.1
+    // @Units: m/s
+    // @User: Standard
+    AP_GROUPINFO("SINK", 14, ModeAutoLand, circle_sink, 2.0f),
 
     AP_GROUPEND
 };
@@ -186,6 +209,11 @@ bool ModeAutoLand::_enter()
     circle_dsc.extra_laps = 0;
     circle_dsc.block_exit = false;
     circle_dsc.final_frac_max = 1.0f;
+    if (!replanning) {
+        height_go_arounds = 0;
+    }
+    circle_dsc.dive_excess = 0;
+    circle_dsc.dive_exit_dist = 0;
     circle_dsc.tconst = 0;
     IGNORE_RETURN(AP_Param::get("TECS_HDEM_TCONST", circle_dsc.tconst));
 
@@ -314,18 +342,22 @@ bool ModeAutoLand::_enter()
     cmd_land.id = MAV_CMD_NAV_LAND;
     cmd_land.content.location = home;
 
-    // runway options: hold the current altitude on the way to the base
-    // circle, and only descend to AUTOLAND_WP_ALT once on the circle
-    bool hold_first = false;
+    // runway options: fly to the base circle heading for circuit height from the
+    // start (update_target_altitude()), so it arrives at circuit height. More than
+    // 3m below circuit height, first climb straight ahead to it: it never turns
+    // below circuit height
+    bool transit_first = false;
     if (!climb_first && runway_options_enabled()) {
-        float cur_abs_m, loiter_abs_m;
-        if (plane.current_loc.get_alt_m(Location::AltFrame::ABSOLUTE, cur_abs_m) &&
-            cmd_loiter.content.location.get_alt_m(Location::AltFrame::ABSOLUTE, loiter_abs_m) &&
-            cur_abs_m > loiter_abs_m + 5.0f) {
-            cmd_climb = cmd_loiter;
-            cmd_climb.content.location.set_alt_m(cur_abs_m, Location::AltFrame::ABSOLUTE);
-            hold_first = true;
+        float hgt;
+        if (height_above_aim(hgt) && hgt < approach_hgt - 3.0f) {
+            Location to = plane.current_loc;
+            to.offset_bearing(plane.gps.ground_course(), 1000.0f);
+            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: %.0fm below circuit, climbing straight out", approach_hgt - hgt);
+            start_climb_out(plane.current_loc, to, approach_hgt);
+            return true;
         }
+        cmd_climb = cmd_loiter;
+        transit_first = true;
     }
 
     // start first leg toward the base leg loiter to alt point
@@ -333,7 +365,7 @@ bool ModeAutoLand::_enter()
         stage = AutoLandStage::CLIMB;
         plane.start_command(cmd_climb);
 
-    } else if (hold_first) {
+    } else if (transit_first) {
         stage = AutoLandStage::TRANSIT;
         plane.start_command(cmd_climb);
         plane.prev_WP_loc = plane.current_loc;
@@ -350,8 +382,9 @@ void ModeAutoLand::update()
 {
     plane.calc_nav_roll();
 
-    // Apply level roll limit in climb stage
-    if (stage == AutoLandStage::CLIMB) {
+    // Apply level roll limit in climb stage, and on a go-around: it climbs straight
+    // along the runway line, like a takeoff
+    if (stage == AutoLandStage::CLIMB || stage == AutoLandStage::GO_AROUND) {
         plane.roll_limit_cd = MIN(plane.roll_limit_cd, plane.g.level_roll_limit*100);
         plane.nav_roll_cd = constrain_int16(plane.nav_roll_cd, -plane.roll_limit_cd, plane.roll_limit_cd);
     }
@@ -375,6 +408,12 @@ void ModeAutoLand::update()
  */
 void ModeAutoLand::update_target_altitude()
 {
+    if (stage == AutoLandStage::GO_AROUND) {
+        Location target = cmd_land.content.location;
+        target.offset_up_m(go_around_hgt);
+        plane.set_target_altitude_location(target);
+        return;
+    }
     if (stage == AutoLandStage::LANDING &&
         !plane.landing.is_on_approach() &&
         !plane.landing.is_flaring()) {
@@ -382,10 +421,18 @@ void ModeAutoLand::update_target_altitude()
         // down to the touchdown point, by distance to go. Holds WP_ALT while
         // still further out than WP_DIST, and keeps descending normally if
         // lining up on the runway takes a while (crosswind)
+        // (left the circle high: a straight dive that joins the glide path halfway
+        // to the aim, so the second half and the flare are normal)
         Location target = cmd_land.content.location;
-        const float dist = target.get_distance(plane.current_loc);
-        const float frac = constrain_float(dist / MAX(target.get_distance(land_start), 10.0f), 0.0f, circle_dsc.final_frac_max);
-        target.offset_up_m(approach_hgt * frac);
+        target.offset_up_m(final_path_hgt(target.get_distance(plane.current_loc)));
+        plane.set_target_altitude_location(target);
+        return;
+    }
+    if (stage == AutoLandStage::TRANSIT) {
+        // on the way to the base circle: head for circuit height from the moment
+        // AUTOLAND is selected, so it arrives there at circuit height
+        Location target = cmd_land.content.location;
+        target.offset_up_m(approach_hgt);
         plane.set_target_altitude_location(target);
         return;
     }
@@ -415,8 +462,8 @@ void ModeAutoLand::update_target_altitude()
   sink rate x 3 s, and the final starts that far above its glide path). At the
   start the read-ahead target is already part way down; the lag turns that into
   the same even sink from the start point. The descent starts from the height
-  the aircraft is at, and never climbs back: a further lap holds the lowest
-  target reached.
+  the aircraft is at, and once started it always leaves at the end of this
+  turn (leave_circle()): no further lap below circuit height.
 
   Without AUTOLAND_FNL_HGT: one continuous glide from circuit height over the
   rest of the turn and the final, by path distance still to go.
@@ -438,7 +485,6 @@ bool ModeAutoLand::circle_descent_height(float &hgt)
     }
 
     const float fnl = MIN(float(final_hgt.get()), approach_hgt);
-    const float dsc = MAX(float(desc_arc.get()), AUTOLAND_MIN_DSC_ARC_DEG);
     const float gs = MAX(plane.gps.ground_speed(), 5.0f);
     const float lead_deg = MIN(degrees(gs * MAX(circle_dsc.tconst, 0.0f) / radius), 60.0f);
     const float ahead = rem_deg - lead_deg;
@@ -449,7 +495,10 @@ bool ModeAutoLand::circle_descent_height(float &hgt)
         const float yaw_rate = degrees(plane.ahrs.get_gyro().z);
         const bool turning = cmd_loiter.content.location.loiter_ccw ? yaw_rate < -5.0f : yaw_rate > 5.0f;
         const float circle_err = fabsf(plane.current_loc.get_distance(cmd_loiter.content.location) - radius);
-        if (!turning || circle_err > MAX(15.0f, 0.25f * radius)) {
+        // wider after each lap at circuit height, so an aircraft flying the circle
+        // wide (faster than planned, or wind) still starts the descent
+        const float err_max = MIN(MAX(15.0f, 0.25f * radius) * (1 + circle_dsc.extra_laps), radius);
+        if (!turning || circle_err > err_max) {
             return false;
         }
         // selected above circuit height: the stock loiter spirals down to it on this
@@ -461,28 +510,41 @@ bool ModeAutoLand::circle_descent_height(float &hgt)
         if (have_hgt && cur_abs - tgt_abs > approach_hgt + 3.0f) {
             return false;
         }
+        // the descent arc: AUTOLAND_DSC_ARC, or longer if that is needed to come down
+        // to AUTOLAND_FNL_HGT at no more than AUTOLAND_SINK (by airspeed: around a
+        // circle the ground speed averages out to about the airspeed), plus 60 degrees
+        // for each climb-out because the last descent couldn't keep up
+        const float start_hgt = have_hgt ? constrain_float(cur_abs - tgt_abs, fnl, approach_hgt) : approach_hgt;
+        float aspd;
+        if (!plane.ahrs.airspeed_TAS(aspd) || aspd < 5.0f) {
+            aspd = gs;
+        }
+        const float sink_plan = MAX(float(circle_sink.get()), 0.5f);
+        const float needed = AUTOLAND_LEVEL_ARC_DEG + degrees((start_hgt - fnl) / sink_plan * aspd / radius) +
+                             60.0f * height_go_arounds;
+        const float dsc = constrain_float(MAX(float(desc_arc.get()), needed), AUTOLAND_MIN_DSC_ARC_DEG, AUTOLAND_MAX_DSC_ARC_DEG);
         if (rem_deg >= dsc - 5.0f) {
             // before the descent start point: passing it starts the descent
             circle_dsc.armed = true;
             circle_dsc.start_deg = dsc;
-        } else if (!circle_dsc.armed && rem_deg - AUTOLAND_LEVEL_ARC_DEG >= 0.6f * (dsc - AUTOLAND_LEVEL_ARC_DEG)) {
-            // established on the circle past the start point: start here if at least
-            // 60% of the descent arc is left (at most 1.7x the planned sink rate),
-            // else one more lap
+        } else if (!circle_dsc.armed && rem_deg >= needed) {
+            // established on the circle past AUTOLAND_DSC_ARC but with enough turn
+            // left for AUTOLAND_SINK: start here. With too little left it circles on
+            // at circuit height until it reaches the start point again
             circle_dsc.armed = true;
             circle_dsc.start_deg = rem_deg;
         }
         if (!circle_dsc.armed || rem_deg > circle_dsc.start_deg) {
             return false;
         }
-        circle_dsc.start_hgt = have_hgt ? constrain_float(cur_abs - tgt_abs, fnl, approach_hgt) : approach_hgt;
+        circle_dsc.start_hgt = start_hgt;
         circle_dsc.started = true;
         circle_dsc.lowest = circle_dsc.start_hgt;
-        const float secs = radius * radians(circle_dsc.start_deg - AUTOLAND_LEVEL_ARC_DEG) / gs;
+        const float secs = radius * radians(circle_dsc.start_deg - AUTOLAND_LEVEL_ARC_DEG) / aspd;
         const float sink = (circle_dsc.start_hgt - fnl) / MAX(secs, 1.0f);
-        if (sink > 2.5f) {
-            // the descent arc is too short for the height to lose
-            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: descent %.1fm/s, raise AUTOLAND_DSC_ARC", sink);
+        if (sink > 1.2f * sink_plan) {
+            // even the longest arc is too short: a circuit too high for AUTOLAND_SINK
+            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: descent %.1fm/s, above AUTOLAND_SINK", sink);
         }
     }
 
@@ -691,15 +753,19 @@ void ModeAutoLand::navigate()
         }
         break;
 
-    case AutoLandStage::TRANSIT:
-        // holding altitude until the base circle is reached
+    case AutoLandStage::TRANSIT: {
+        // to the base circle, heading for circuit height (update_target_altitude())
         plane.update_loiter(cmd_climb.p1);
         if (plane.reached_loiter_target()) {
             stage = AutoLandStage::LOITER;
             plane.start_command(cmd_loiter);
-            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: on circle, descending");
+            float hgt;
+            if (height_above_aim(hgt)) {
+                gcs().send_text(MAV_SEVERITY_INFO, "Autoland: on circle at %.0fm", hgt);
+            }
         }
         break;
+    }
 
     case AutoLandStage::LOITER: {
         // check if we have arrived and completed loiter at base leg waypoint
@@ -713,58 +779,206 @@ void ModeAutoLand::navigate()
             }
             break;
         }
-        if (!ready) {
+        // once the circle descent has started the aircraft is below circuit height:
+        // it leaves the circle at this pass even if the lineup check missed its
+        // window, and never circles on at the lowered height. The stock lineup check
+        // widens 10 degrees per lap flown, until after many laps at circuit height it
+        // passes at almost any heading: only leave within 15 degrees of lined up
+        const float rem = final_turn_remaining_deg();
+        const bool in_window = !fnl_mode || rem < 15.0f;
+        const bool must_leave = fnl_mode && circle_dsc.started && rem < 1.0f;
+        if (!(ready && in_window) && !must_leave) {
             break;
         }
-        if (fnl_mode && circle_dsc.extra_laps < 2) {
-            // don't start the final high: that forces a dive to catch the glide path
-            const float fnl = MIN(float(final_hgt.get()), approach_hgt);
-            float cur_abs, tgt_abs;
-            if (plane.current_loc.get_alt_m(Location::AltFrame::ABSOLUTE, cur_abs) &&
-                cmd_land.content.location.get_alt_m(Location::AltFrame::ABSOLUTE, tgt_abs) &&
-                cur_abs - tgt_abs > fnl + AUTOLAND_EXIT_HIGH_M) {
-                circle_dsc.extra_laps++;
-                circle_dsc.block_exit = true;
-                gcs().send_text(MAV_SEVERITY_INFO, "Autoland: %.0fm high on the final turn, another lap",
-                                cur_abs - tgt_abs - fnl);
-                break;
-            }
-        }
-        stage = AutoLandStage::LANDING;
-        if (runway_options_enabled() && desc_arc > 0) {
-            if (fnl_mode) {
-                // the final glides from AUTOLAND_FNL_HGT where the aircraft leaves the
-                // circle (usually a little before the final approach point) to the aim:
-                // land_start's height is put on that line
-                const float final_len = MAX(cmd_land.content.location.get_distance(land_start), 10.0f);
-                const float exit_dist = MAX(plane.current_loc.get_distance(cmd_land.content.location), final_len);
-                circle_dsc.final_frac_max = MIN(exit_dist / final_len, 2.0f);
-                approach_hgt = MIN(float(final_hgt.get()), approach_hgt) / circle_dsc.final_frac_max;
-            } else {
-                // the planned glide is already part way down at the end of
-                // the turn: continue the final from that height
-                const float radius = plane.nav_controller->loiter_radius(cmd_loiter.p1);
-                const float final_len = MAX(cmd_land.content.location.get_distance(land_start), 10.0f);
-                approach_hgt *= final_len / (radius * radians(float(desc_arc.get())) + final_len);
-            }
-            float tgt_abs;
-            if (cmd_land.content.location.get_alt_m(Location::AltFrame::ABSOLUTE, tgt_abs)) {
-                land_start.set_alt_m(tgt_abs + approach_hgt, Location::AltFrame::ABSOLUTE);
-            }
-        }
-        plane.start_command(cmd_land);
-        // Crosstrack from the land start location
-        plane.prev_WP_loc = land_start;
+        leave_circle();
         break;
     }
 
     case AutoLandStage::LANDING:
+        if (runway_options_enabled() && plane.landing.get_abort_throttle_enable() &&
+            !plane.landing.is_flaring() && plane.get_throttle_input() >= 90) {
+            start_go_around("throttle");
+            break;
+        }
+        if (runway_options_enabled() && desc_arc > 0 && is_positive(final_hgt.get()) &&
+            !plane.landing.is_flaring()) {
+            // pushed well above the final's path (a strong updraft): the last resort
+            float hgt;
+            const float limit = MAX(float(dive_max.get()), AUTOLAND_EXIT_HIGH_M) + AUTOLAND_EXIT_HIGH_M;
+            if (height_above_aim(hgt)) {
+                const float above = hgt - final_path_hgt(cmd_land.content.location.get_distance(plane.current_loc));
+                if (above > limit) {
+                    char why[32];
+                    hal.util->snprintf(why, sizeof(why), "%.0fm above glide path", above);
+                    start_go_around(why);
+                    break;
+                }
+            }
+        }
         plane.set_flight_stage(AP_FixedWing::FlightStage::LAND);
         plane.verify_command(cmd_land);
         // make sure we line up
         plane.auto_state.crosstrack = true;
         break;
+
+    case AutoLandStage::GO_AROUND: {
+        plane.nav_controller->update_waypoint(plane.prev_WP_loc, plane.next_WP_loc);
+        float hgt;
+        if (height_above_aim(hgt) && hgt >= go_around_hgt - 1.0f) {
+            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: at %.0fm, back to the base circle", hgt);
+            if (height_go_arounds > 0) {
+                gcs().send_text(MAV_SEVERITY_INFO, "Autoland: next descent starts %u deg earlier", 60U * height_go_arounds);
+            }
+            // plan the circuit again from here, as if AUTOLAND had just been selected
+            replanning = true;
+            const bool ok = _enter();
+            replanning = false;
+            if (!ok) {
+                // can't happen in flight: keep climbing straight out
+                stage = AutoLandStage::GO_AROUND;
+            }
+        }
+        break;
     }
+    }
+}
+
+/*
+  height of the final's path above the touchdown aim, dist metres out: the glide
+  from AUTOLAND_FNL_HGT at the circle exit, plus, after leaving the circle high,
+  a straight dive that joins it halfway to the aim
+ */
+float ModeAutoLand::final_path_hgt(float dist) const
+{
+    const float final_len = MAX(cmd_land.content.location.get_distance(land_start), 10.0f);
+    float hgt = approach_hgt * constrain_float(dist / final_len, 0.0f, circle_dsc.final_frac_max);
+    if (is_positive(circle_dsc.dive_excess)) {
+        const float join = 0.5f * circle_dsc.dive_exit_dist;
+        hgt += circle_dsc.dive_excess * constrain_float((dist - join) / MAX(circle_dsc.dive_exit_dist - join, 1.0f), 0.0f, 1.0f);
+    }
+    return hgt;
+}
+
+bool ModeAutoLand::height_above_aim(float &hgt) const
+{
+    float cur_abs, tgt_abs;
+    if (!plane.current_loc.get_alt_m(Location::AltFrame::ABSOLUTE, cur_abs) ||
+        !cmd_land.content.location.get_alt_m(Location::AltFrame::ABSOLUTE, tgt_abs)) {
+        return false;
+    }
+    hgt = cur_abs - tgt_abs;
+    return true;
+}
+
+/*
+  leaving the base circle at the end of the final turn.
+
+  With AUTOLAND_FNL_HGT (runway options): the final glides from AUTOLAND_FNL_HGT.
+  If the aircraft is more than AUTOLAND_EXIT_HIGH_M above that:
+  - still at circuit height (the circle descent hasn't started): another lap at
+    circuit height, as many as it takes to reach the descent start point
+  - part way down, at most AUTOLAND_DIVE above it: a dive to the final's glide
+    path, joining it halfway to the aim. It comes in a little faster
+  - higher: a straight climb along the runway line to circuit height, then back
+    to the base circle, with the next descent started 60 degrees earlier. It never
+    flies another lap below circuit height.
+ */
+void ModeAutoLand::leave_circle(void)
+{
+    const bool fnl_mode = runway_options_enabled() && desc_arc > 0 && is_positive(final_hgt.get());
+    const float fnl = MIN(float(final_hgt.get()), approach_hgt);
+    const float final_len = MAX(cmd_land.content.location.get_distance(land_start), 10.0f);
+    const float exit_dist = MAX(plane.current_loc.get_distance(cmd_land.content.location), final_len);
+    circle_dsc.dive_excess = 0;
+    float hgt;
+    if (fnl_mode && height_above_aim(hgt) && hgt > fnl + AUTOLAND_EXIT_HIGH_M) {
+        if (!circle_dsc.started) {
+            circle_dsc.extra_laps++;
+            circle_dsc.block_exit = true;
+            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: %.0fm high on the final turn, another lap", hgt - fnl);
+            return;
+        }
+        if (hgt - fnl > dive_max) {
+            // the descent couldn't keep up: start the next one earlier
+            if (height_go_arounds < 4) {
+                height_go_arounds++;
+            }
+            const float climb_hgt = MAX(approach_hgt, float(final_wp_alt.get()));
+            gcs().send_text(MAV_SEVERITY_INFO, "Autoland: %.0fm high, climbing straight out to %.0fm", hgt - fnl, climb_hgt);
+            Location from, to;
+            runway_line(from, to);
+            start_climb_out(from, to, climb_hgt);
+            return;
+        }
+        // dive to the glide path, joining it halfway to the aim: past halfway the
+        // landing code flares LAND_FLARE_SEC before the ground at the sink rate it
+        // has, so a steep glide all the way flares high and floats far past the aim
+        circle_dsc.dive_excess = hgt - fnl;
+        circle_dsc.dive_exit_dist = exit_dist;
+        gcs().send_text(MAV_SEVERITY_INFO, "Autoland: %.0fm high, diving to the glide path", hgt - fnl);
+    }
+
+    stage = AutoLandStage::LANDING;
+    if (runway_options_enabled() && desc_arc > 0) {
+        if (fnl_mode) {
+            // the final glides from AUTOLAND_FNL_HGT where the aircraft leaves the
+            // circle (usually a little before the final approach point) to the aim:
+            // land_start's height is put on that line
+            circle_dsc.final_frac_max = MIN(exit_dist / final_len, 2.0f);
+            approach_hgt = fnl / circle_dsc.final_frac_max;
+        } else {
+            // the planned glide is already part way down at the end of
+            // the turn: continue the final from that height
+            const float radius = plane.nav_controller->loiter_radius(cmd_loiter.p1);
+            approach_hgt *= final_len / (radius * radians(float(desc_arc.get())) + final_len);
+        }
+        float tgt_abs;
+        if (cmd_land.content.location.get_alt_m(Location::AltFrame::ABSOLUTE, tgt_abs)) {
+            land_start.set_alt_m(tgt_abs + approach_hgt, Location::AltFrame::ABSOLUTE);
+        }
+    }
+    plane.start_command(cmd_land);
+    // Crosstrack from the land start location
+    plane.prev_WP_loc = land_start;
+}
+
+// the runway line in the landing direction, from AUTOLAND_WP_DIST behind the
+// touchdown aim to 1km past it
+void ModeAutoLand::runway_line(Location &from, Location &to) const
+{
+    const float heading = plane.takeoff_state.initial_direction.heading;
+    from = cmd_land.content.location;
+    from.offset_bearing(heading, -MAX(float(final_wp_dist.get()), 10.0f));
+    to = cmd_land.content.location;
+    to.offset_bearing(heading, 1000.0f);
+}
+
+/*
+  climb straight along the line from-to, with the roll limited to
+  LEVEL_ROLL_LIMIT as on a takeoff, to hgt above the touchdown aim (at least
+  10m). Only then does it turn, back onto the base circle (navigate(), GO_AROUND)
+ */
+void ModeAutoLand::start_climb_out(const Location &from, const Location &to, float hgt)
+{
+    go_around_hgt = MAX(hgt, AUTOLAND_GO_AROUND_MIN_HGT);
+    stage = AutoLandStage::GO_AROUND;
+    plane.set_flight_stage(AP_FixedWing::FlightStage::NORMAL);
+    plane.prev_WP_loc = from;
+    plane.next_WP_loc = to;
+}
+
+/*
+  go-around, the last resort (pushed well above the glide path on the final, or
+  the throttle stick): climb straight out along the runway line to
+  AUTOLAND_WP_ALT, the lowest the aircraft may be anywhere but on the final, then
+  back to the base circle. It never turns off the runway line below that.
+ */
+void ModeAutoLand::start_go_around(const char *why)
+{
+    Location from, to;
+    runway_line(from, to);
+    start_climb_out(from, to, float(final_wp_alt.get()));
+    gcs().send_text(MAV_SEVERITY_WARNING, "Autoland: go-around (%s), climb to %.0fm on runway line", why, go_around_hgt);
 }
 
 /*
